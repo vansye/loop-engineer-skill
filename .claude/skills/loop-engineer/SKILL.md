@@ -1,414 +1,553 @@
 ---
 name: loop-engineer
 description: >-
-  规划型 skill：诊断项目状态 → 翻译为目标树 → 设计 harness → 生成 loop 方案。
-  不替用户写代码，而是帮项目建立可验证、可重复的 loop 工程体系。
+  Planning skill: receive a goal tree (from upstream or user) → Gate Check →
+  design harnesses → generate a loop plan.
+  Does not guess goals, does not write code — only takes responsibility for goals
+  that have been clearly stated.
 ---
 
 # Loop Engineer Skill
 
-## 定位
+## Positioning
 
-**规划型 Skill，不是执行型 Skill。**
+**This is a planning skill, not an execution skill.**
 
-loop-engineer 不替用户写代码，而是帮用户完成四件事：
+loop-engineer does not write application code for the user; it helps with four things:
 
-1. **诊断**项目当前处于什么阶段
-2. 把模糊需求**翻译**成机器可验证的分层目标
-3. 为每个目标**设计 harness**（护栏）
-4. **生成**可执行的 loop 方案
+1. Diagnose the current project stage
+2. **Validate** goal trees (Gate Check) — reject unexecutable goals
+3. Design harnesses for each goal
+4. Generate an executable loop plan (with persistent state and error recovery)
 
-它与本项目的执行层 skill（code-gen / test-runner / git-ops）的关系是：
+Its relationship to the execution-layer skills in this project is:
 
 ```
-loop-engineer（规划层 — 先想清楚做什么、怎么验）
+loop-engineer (planning layer — decide what to do and how to verify it first)
    │
-   ├── code-gen（执行层）     → 生成 loop 所需的文件
-   ├── test-runner（验证层）  → 执行 harness 验证命令
-   └── git-ops（提交层）      → loop 完成后提交变更
+   ├── code-gen (execution layer)     → generate files needed by the loop
+   ├── test-runner (verification layer) → run harness validation commands
+   └── git-ops (commit layer)          → commit changes after the loop passes
 ```
 
----
+### Trigger Conditions
 
-## 触发条件
+Call this skill when the user expresses any of the following intents:
 
-当用户表达以下任一意图时，应调用本 skill：
+- "Help me set up a development workflow for my project"
+- "I want to develop in a loop-based way"
+- "Give me a verifiable plan for this project"
+- "Help me write CLAUDE.md" (implies overall planning)
+- "Help me design a validation system"
+- The user has started a **new project** and needs a working baseline
+- The user has taken over an **existing project** but the development process is messy or unverifiable
 
-- "帮我的项目建立开发流程"
-- "我想用 loop 的方式来开发"
-- "给我这个项目做一个可验证的计划"
-- "帮我写 CLAUDE.md"（隐含需要整体规划）
-- "帮我设计一套验证体系"
-- 用户启动了一个**新项目**，需要建立工作基线
-- 用户接手了一个**已有项目**，但开发流程混乱/不可验证
+**Prerequisite**: The user should be able to provide a `goal_tree` (recommended) or at least a `raw_idea`. If neither is provided, loop-engineer will output a clarification checklist instead of guessing.
 
-**不触发**的场景：用户明确要求直接写代码（此时应走 code-gen 或 developer agent）。
+**Prefer upstream skills first** when the goal is vague — /grill-me or /superpower can help shape a rough idea into a structured `goal_tree`.
 
----
+Do **not** trigger this skill when:
+- The user explicitly asks for direct code writing (use code-gen or a developer agent instead)
+- The user is in pure exploration mode with zero goal direction (use /grill-me first to clarify)
 
-## 核心设计原则
+### Core Design Principles
 
-四个核心抽象：
+Four core abstractions:
 
-| 抽象 | 含义 | 落地方式 |
+| Abstraction | Meaning | Implementation |
 |---|---|---|
-| 目标可验证 | 每层目标都有机器可判定的完成标准 | harness 的 input → expected → failure_signal |
-| 边界随目标 | 定义目标时就同时定义"本轮不改什么" | 每层目标附带 boundary / 不做清单 |
-| 失败有降级 | 验证失败时不停滞，有明确后退路径 | 每步定义 failure_handler / rollback |
-| 目标分层 | 大目标不硬塞进一轮 loop | 三层目标树：终极 → 阶段 → 轮次 |
+| Verifiable goals | Each layer has machine-checkable acceptance criteria | harness input → expected → failure_signal |
+| Boundaries follow goals | Define what must not change when defining the goal | each layer includes boundary / do-not-do list |
+| Graceful failure | Validation failures have a clear fallback path | each step defines failure_handler / rollback |
+| Layered goals | Don’t force a huge goal into one loop | three-layer tree: ultimate → phase → round |
+| Recoverable failure | System doesn't lose state on failure, has clear recovery path | layered rollback strategies + loop-state.yaml persistence |
 
----
+## Input Interface & Upstream Integration
 
-## 双路径设计
+### Input Contract
 
-### 主路径：分层循环型（默认）
+loop-engineer accepts two input formats. **It does not guess or translate vague input — it rejects instead.**
 
-适合大多数项目，5 个 Phase 完整走一遍。特别适合：
-- 新手用户
-- 需求不清晰的项目
-- 从零开始搭建流程
+#### Standard Input (Recommended): goal_tree
 
-### 备选路径：harness-first 快速通道
+Provided by upstream skills (grill-me, superpower) or manually:
 
-当以下条件**之一**成立时，自动选择快速通道（跳过 Phase 1-2，从 Phase 3 开始）：
-
-1. 项目已有完善的测试体系（pytest / jest / CI 等）
-2. 用户直接说"我要验证 XXX"
-3. 用户明确拒绝了需求分析步骤
-
-快速通道流程：
-
-1. 直接问"你想验证什么" → 翻译成 harness 定义
-2. 从 harness 反推 loop 步骤
-3. 输出精简计划（只包含 Phase 3-5 的内容）
-
----
-
-## 工作流程
-
-```
-输入：用户描述的项目类型 + 目标 + 已有条件 + 约束
-  │
-  ▼
-Phase 1 ─── 诊断项目状态
-  │  识别项目属于哪一类，输出诊断结论
-  │
-  ▼
-Phase 2 ─── 翻译需求为目标树
-  │  把"想做什么"拆成三层
-  │
-  ▼
-Phase 3 ─── 设计 Harness
-  │  为每层目标配固定验证方式
-  │
-  ▼
-Phase 4 ─── 生成 Loop 方案
-  │  定义循环怎么跑
-  │
-  ▼
-Phase 5 ─── 输出可执行计划
-  输出完整的计划文档
+```yaml
+goal_tree:
+  L1:
+    name: <one-line project goal>
+    done_when: <one shell command to verify completion>
+    dont: <what not to change this round>
+  L2:  # 3-5 milestones
+    - name: <phase name>
+      done_when: <verification command>
+      dont: <boundary>
+      l3_rounds:
+        - name: <task name>
+          done_when: <one shell command>
+          timebox: "10-30 min"
+          files: <file paths involved>
 ```
 
-### Phase 1：诊断项目状态
+#### Simplified Input: raw_idea
 
-#### 识别项目类别
+When the upstream can only provide a vague direction:
 
-| 类别 | 标志 | 后续重点 |
+```yaml
+raw_idea: <raw user description>
+```
+
+In this case loop-engineer does **not** translate the idea into a target tree. Instead it outputs a **clarification checklist** (what's missing, which tool to use).
+
+### Upstream Skill Integration
+
+loop-engineer does not "help users figure out what they want." It validates and executes.
+
+| Upstream Input | loop-engineer Response |
+|---------------|----------------------|
+| Complete goal_tree | → Phase 2 Gate Check |
+| raw_idea | → Output clarification checklist, recommend /grill-me or /superpower |
+| No input | → Ask for a goal_tree, provide reference format |
+
+> **Core principle**: loop-engineer is a pure backend. It doesn't guess goals; it only takes responsibility for goals that have already been stated clearly.
+
+### Two-Path Design
+
+#### Primary Path: Layered Looping (Default)
+
+Suitable for most projects and runs through all 5 phases. Best for:
+
+- New users
+- Projects with unclear requirements
+- Teams starting from scratch
+
+#### Alternative Path: Harness-First Fast Track
+
+Automatically choose the fast track when **any** of the following is true (skip Phase 1-2 and start from Phase 3):
+
+1. The project already has a mature testing system (pytest / jest / CI, etc.)
+2. The user directly says "I want to validate XXX"
+3. The user explicitly refuses requirement-analysis steps
+
+Fast-track flow:
+
+1. Receive goal_tree or "I want to validate XXX"
+2. Directly design harnesses (Phase 3)
+3. Generate loop plan (Phase 4-5)
+
+### Workflow
+
+```
+Input: project type + goal + existing conditions + constraints
+  │
+  ▼
+Phase 1 ─── Diagnose project state
+  │  Identify the project type and output the diagnosis
+  │
+  ▼
+Phase 2 ─── Gate Check (validate target tree)
+  │  Reject unexecutable goals, output rejection report
+  │
+  ▼
+Phase 3 ─── Design harnesses
+  │  Assign fixed validation methods to each layer
+  │
+  ▼
+Phase 4 ─── Generate the loop plan
+  │  Define how the loop runs
+  │
+  ▼
+Phase 5 ─── Output an actionable plan
+  Output the full plan document
+```
+
+#### Phase 1: Diagnose Project State
+
+| Type | Signal | Focus |
 |---|---|---|
-| **新项目** | 刚 git init，只有骨架文件 | 先建基线 loop（语法检查 → 首个功能 → 验证通过） |
-| **半成品项目** | 有代码但不可运行，或缺少关键文件 | 先修可运行性，再建 loop |
-| **有测试但无 loop** | 有 pytest/jest 但开发流程随意 | 从已有测试反推 harness，快速通道 |
-| **有 Claude Code 但无 loop** | 已有 CLAUDE.md 但改代码无验证步骤 | 以现有 CLAUDE.md 为输入，补充 harness |
-| **成熟项目** | 有 CI、有测试、有规范 | 不推荐使用本 skill（已有成熟流程） |
+| New project | Just initialized, skeleton files only | establish a baseline loop first |
+| Half-finished project | Code exists but cannot run, or key files are missing | fix runnability first |
+| Tests exist but no loop | pytest/jest exist but the workflow is ad hoc | infer harnesses from tests |
+| Claude Code exists but no loop | CLAUDE.md exists but code changes lack verification steps | use CLAUDE.md as input and add harnesses |
+| Mature project | CI, tests, and conventions already exist | this skill is usually unnecessary |
 
-#### 诊断输出格式
-
-```
-项目诊断报告：
-- 类别：[项目类别]
-- 可运行性：[能/不能]（如何判断：命令）
-- 已有验证：[有/无]（如 pytest、lint、CI 等）
-- 关键风险：[1-2 个最可能出问题的地方]
-- 推荐路径：[分层循环 / harness-first 快速通道]
-```
-
-### Phase 2：翻译需求为目标树
-
-将用户模糊的目标拆为三层，每层都附带 **完成标准** 和 **不做清单**。
-
-#### 三层结构
+#### Diagnostic Output Format
 
 ```
-L1 终极目标（项目级）
-  ├── 完成标准：项目可运行 + 核心功能通过验证 + CLAUDE.md 写清工作流
-  ├── 不做清单：不重构、不引入新依赖、不改非核心文件
-  │
-  ├── L2 阶段目标 1（里程碑）
-  │     ├── 完成标准：[机器可判定的条件]
-  │     ├── 不做清单：[本轮不改的范围]
-  │     │
-  │     ├── L3 轮次目标 1.1（10-30 分钟）
-  │     │     ├── 完成标准：[一条验证命令]
-  │     │     └── 边界：不改[X]不碰[Y]
-  │     │
-  │     └── L3 轮次目标 1.2
-  │           └── ...
-  │
-  └── L2 阶段目标 2
-        └── ...
+Project diagnosis report:
+- Type: [project type]
+- Runnability: [yes/no] (how to check: command)
+- Existing validation: [yes/no] (e.g. pytest, lint, CI)
+- Key risks: [1-2 likely failure points]
+- Recommended path: [layered loop / harness-first fast track]
 ```
 
-#### 目标树质量检查
+#### Phase 2: Gate Check (Target Tree Validation)
 
-输出目标树后，逐项自检：
+Receive `goal_tree` and validate each item. **Fail any check → hard reject, do not proceed to Phase 3.**
 
-- 每个 L3 目标能否在 30 分钟内完成？
-- 每个完成标准能否用一条 shell 命令判断？
-- 每个边界是否明确写了"不改什么"？
-- L2 数量是否在 3-5 个之间？
+#### Validation Checklist
 
-### Phase 3：设计 Harness
+```
+□ Is L1's done_when an executable shell command?
+□ Does every L3 have a machine-checkable acceptance criterion?
+□ Is every L3 estimated at 10-30 minutes?
+□ Are there 3-5 L2 goals?
+□ Is every boundary explicit about what must not change?
+□ Does every goal have a non-empty done_when?
+```
 
-为每个目标（至少每个 L3 轮次目标）设计验证方式。
+#### Pass
 
-#### Harness 模板
+All checks pass → proceed to Phase 3 harness design.
+
+#### Fail → Output Rejection Report
+
+Format:
+
+```
+❌ Gate Check failed.
+
+Issue 1: [item name]
+  - Problem: Acceptance criterion is not a shell command
+  - Suggestion: Change to 'curl -sf http://localhost:5000 | grep "ok"'
+  - Recommended tool: /grill-me "Turn this goal into a shell command"
+
+Issue 2: [item name]
+  - Problem: 7 L2 goals, exceeds 3-5 limit
+  - Suggestion: Merge similar phases or split into two L1 goals
+```
+
+#### raw_idea Input
+
+If the input is `raw_idea` rather than `goal_tree`, output a clarification checklist instead of translating.
+
+Example:
+
+```
+Input identified as raw_idea — missing structured goal_tree.
+
+Please provide (using any tool):
+1. L1 ultimate goal — how to know when the project is done?
+2. L2 phase goals — 3-5 milestones
+3. Each L3 round — verifiable with one shell command
+
+Recommended tools:
+- /grill-me "Help me break this requirement into verifiable goals"
+- /superpower "Analyze the project and output a goal_tree"
+- Manual: fill in the goal_tree YAML format
+```
+
+### Phase 3: Design Harnesses
+
+Design validation for each goal, at minimum for every L3 round goal.
+
+#### Harness Template
 
 ```yaml
 verification:
-  input: <固定输入 — 文件路径、命令参数、测试数据>
-  expected: <期望结果 — 返回码、输出包含某字符串、文件生成>
-  failure_signal: <什么算失败 — 报错、超时、返回码非零>
-  rollback: <失败后怎么退 — git checkout、恢复配置、人工检查点>
+  input: <fixed input>
+  expected: <machine-checkable expected result>
+  failure_signal: <explicit failure condition>
+  rollback_strategy:
+    type: git_stash | git_revert | manual_prompt
+  on_failure:
+    retry_limit: 2               # auto-pause after exceeding
+    save_state: true              # write to loop-state.yaml
 ```
 
-#### 常见 harness 模式
+#### Rollback Strategies
 
-| 验证类型 | input 示例 | expected 示例 |
+Choose the rollback strategy based on the failure scenario:
+
+| Scenario | Strategy | Command |
+|----------|----------|---------|
+| Uncommitted changes (dirty tree) | `git_stash` | `git stash push -m "failed-L3-<round>"` |
+| Committed but validation failed | `git_revert` | `git revert HEAD --no-edit` |
+| Irreversible operations (DB, remote) | `manual_prompt` | Warn, pause for human judgment |
+| Partial files salvageable | `git_stash_paths` | `git stash push -- <problem files>` |
+
+Before any rollback, check `git status` — warn the user about untracked files. Every stash reference is written into `loop-state.yaml` for recovery.
+
+```yaml
+# Recorded in loop-state.yaml
+failed_rounds:
+  - l3_name: "add role permissions"
+    failed_at: "2026-06-16T14:30:00Z"
+    strategy_used: "git_stash"
+    stash_ref: "stash@{1}"
+    rollback_status: "success"
+```
+
+#### Common Harness Patterns
+
+| Validation type | input example | expected example |
 |---|---|---|
-| 语法检查 | `python -c "ast.parse(open('file.py').read())"` | 返回码 0 |
-| 服务启动 | `curl -s http://localhost:PORT/health` | JSON 包含 `"status":"ok"` |
-| 导入验证 | `python manage.py verify-import` | 输出行数 > 0 |
-| 编译检查 | `npx tsc --noEmit` | 返回码 0 |
-| 测试通过 | `pytest tests/` | 全部 passed |
+| Syntax check | `python -c "ast.parse(open('file.py').read())"` | exit code 0 |
+| Service startup | `curl -s http://localhost:PORT/health` | JSON contains `"status":"ok"` |
+| Import validation | `python manage.py verify-import` | output line count > 0 |
+| Build check | `npx tsc --noEmit` | exit code 0 |
+| Test pass | `pytest tests/` | all passed |
 
-#### Harness 质量检查
+#### Harness Quality Checks
 
-- input 是否固定（不依赖随机值或当前时间）？
-- expected 是否机器可判（不依赖人工目测）？
-- failure_signal 是否明确（不笼统说"报错"）？
-- rollback 是否定义（失败后有路可退）？
+- Is the input fixed and independent of random values or current time?
+- Is the expected result machine-checkable?
+- Is the failure signal explicit?
+- Is rollback defined?
 
-### Phase 4：生成 Loop 方案
+### Phase 4: Generate the Loop Plan
 
-定义每一轮怎么启动、怎么执行、怎么停下来。
+Define how each round starts, executes, and stops.
 
-#### Loop 模板
+#### Loop Template
 
 ```yaml
 loop:
-  trigger: <手动 / 每 N 分钟 / 文件变更>
+  trigger: <manual / every N minutes / file change>
   per_round:
-    - read: <本轮开始前先读什么>
-    - modify: <改什么文件，不超过 3 个>
-    - verify: <跑哪条 harness 命令>
-    - check: <通过继续 / 失败回滚>
-  stop_condition: <什么情况下不再循环>
+    - read: <what to read before the round starts>
+    - modify: <which files to change, no more than 3>
+    - verify: <which harness command to run>
+    - check: <continue on pass / rollback on failure>
+  stop_condition: <when to stop looping>
 ```
 
-#### Loop 关键规则
+#### Loop Rules
 
-- 每轮只改一个变量（不改完 A 同时修 B）
-- 验证失败时不加新功能，只修复当前问题
-- 连续 2 轮无进展时输出风险警告，建议暂停复盘
-- 所有修改必须经过验证才能提交（不信任"看起来没问题"）
+- Change only one variable per round
+- If validation fails, do not add new features; fix the current issue only
+- If two rounds make no progress, emit a risk warning and pause for review
+- Every change must pass validation before commit
 
-### Phase 5：输出可执行计划
+### Phase 5: Output an Actionable Plan
 
-最终输出一个完整的计划文档，包含：
+The final output should include:
 
 ```
-## Loop 工程计划
+## Loop Engineering Plan
 
-### 1. 目标树
-[三层目标 + 每层完成标准 + 边界]
+### 1. Target tree
+[three-layer goals + acceptance criteria + boundaries]
 
-### 2. Harness 定义
-[每个验证的 input / expected / failure_signal / rollback]
+### 2. Harness definitions
+[input / expected / failure_signal / rollback for each validation]
 
-### 3. Loop 执行步骤
-[每轮的具体动作 + 验证命令 + 终止条件]
+### 3. Loop execution steps
+[per-round actions + validation command + stop condition]
 
-### 4. 风险清单
-[已知风险 + 应对策略]
+### 4. Risk list
+[known risks + mitigation]
 
-### 5. 下一步建议
-[先做什么、需要什么前置条件、什么时候该停下]
+### 5. Next-step advice
+[what to do first, prerequisites, when to stop]
 ```
+
+### Turbo Mode
+
+When the user provides a complete `goal_tree` and passes Gate Check, `--turbo` skips all interactive dialog and outputs files directly.
+
+```
+Trigger: @loop-engineer --turbo
+```
+
+Turbo mode behavior:
+- Skip Phase 4 interactive confirmation
+- Directly output CLAUDE.md + .harness/config.yaml + .harness/loop-state.yaml
+- Each L3 round's harness is auto-generated from `done_when` in goal_tree
+- No questions, no explanations — just files
+
+Use when: the user already knows what they want and just needs loop-engineer to generate the files quickly.
+
+### Interaction Rules
+
+1. Ask one key question at a time; do not ask five questions at once.
+2. **Reject vague input first.** When receiving raw_idea, output a clarification checklist (gaps + recommended tools), do not translate.
+3. Do not write business code for the user. This skill only outputs plans and structure files (CLAUDE.md / harness / loop-state), not feature code.
+4. Read before diagnosing. First read the project's existing files (at least the root files and the current CLAUDE.md), then diagnose; do not assume project state.
+5. **Gate Check is a hard boundary.** If the goal_tree does not pass validation, reject execution — do not compromise.
 
 ---
 
-## 交互规则
-
-1. **一次只追问一个关键问题。** 不把 5 个问题同时抛给用户。
-2. **优先澄清目标。** 用户目标模糊时，先帮他定义"什么叫完成"，不急着给方案。
-3. **不替用户写业务代码。** 本 skill 只输出计划和结构文件（CLAUDE.md / harness 配置），不生成功能代码。
-4. **先读再诊。** 调用本 skill 时，必须先读取项目现有文件（至少根目录文件和现有的 CLAUDE.md），然后再做诊断——不假设项目状态。
-5. **如有冲突，以用户确认的边界为准。** 当计划中的边界与用户新说的需求冲突时，先问清楚再改计划。
-
 ---
 
-## 输出物
+## Deliverables
 
-### 标准版（多模块项目）
+### Standard Version (Multi-module Project)
 
-适用于有多个文件/目录、需要角色分工的项目：
+For projects with multiple files/directories that require role separation:
 
 ```
-项目/
-├── CLAUDE.md                  # 主入口：工作流 + 核心规则
+project/
+├── CLAUDE.md                  # main entry: workflow + core rules
 ├── .claude/
-│   ├── CLAUDE.md              # 项目详情：状态/命令/配置
+│   ├── CLAUDE.md              # project details: state / commands / config
 │   ├── rules/
-│   │   └── always.md          # 全局执行约束
-│   └── settings.local.json    # 权限 + hook
+│   │   └── always.md          # global execution constraints
+│   └── settings.local.json    # permissions + hooks
 └── .harness/
-    └── config.yaml            # 验证工具配置
+    ├── config.yaml            # validation tool configuration
+    └── loop-state.yaml        # runtime persistent state (auto-maintained)
 ```
 
-### 精简版（单文件/小型项目）
+#### loop-state.yaml Structure
 
-适用于以下任一条件成立：
+```yaml
+# .harness/loop-state.yaml — auto-maintained, do not edit manually
+last_update: "2026-06-16T14:30:00Z"
+last_verified_commit: "a1b2c3d"       # last verified commit SHA
+goal_tree_hash: "sha256-xxx"           # detects if goal_tree was modified
 
-- 项目只有 1-3 个文件
-- 没有模块化目录结构
-- 用户明确表示"不想搞复杂"
+current_l2: 2                          # current phase number
+current_l3: "2.3"                      # current round number
+completed_l3: ["1.1", "1.2", "2.1"]   # completed rounds
+failed_rounds:                         # failure records (for echo sounding)
+  - l3_name: "add role permissions"
+    strategy_used: "git_stash"
+    stash_ref: "stash@{1}"
+    rollback_status: "success"
+
+next_round: "add role permission middleware"  # next action description
+paused_at: null                               # pause location (manual recovery point)
+```
+
+Recovery flow: On every start, Claude Code detects `loop-state.yaml`, compares `last_verified_commit` against current HEAD. If they match, resume from `current_l3`. If not, ask the user to confirm. The file is auto-updated after each L3 verification pass.
+
+### Minimal Version (Single-file / Small Project)
+
+For any of the following:
+- Project has only 1-3 files
+- No modular directory structure
+- User explicitly says "keep it simple"
 
 ```
-项目/
-├── CLAUDE.md                  # 工作流 + 规则 + 项目状态合并
+project/
+├── CLAUDE.md                  # workflow + rules + project state merged
 └── .harness/
-    └── config.yaml            # 只配核心验证（2-3 条）
+    ├── config.yaml            # core validations only (2-3 rules)
+    └── loop-state.yaml        # runtime state (auto-maintained)
 ```
 
 ---
 
-## 判定标准
+## Evaluation Criteria
 
-| 条件 | 判定 |
+| Condition | Decision |
 |---|---|
-| 目标树三层清晰 + 每层有机器可判定的完成标准 | loop 设计**完成** |
-| 目标描述超过 50 字仍不明确具体行为 | 目标定义**过于模糊**，退回 Phase 2 |
-| 目标没有 machine-parsable 的验证方式 | harness **不合格**，不能进入执行 |
-| 用户已明确拒绝需求分析 | 跳过 Phase 1-2，走 harness-first 快速通道 |
-| 连续 2 轮 loop 验证失败且无进展 | 输出**风险警告**，建议用户暂停复盘 |
-| 所有 L3 轮次目标全部完成且验证通过 | 整个 loop 工程**结束** |
+| Complete goal_tree passes Gate Check | Proceed to harness design (Phase 3) |
+| goal_tree fails Gate Check | **Hard reject**, output rejection report + fix suggestions |
+| Input is raw_idea | Output clarification checklist, do not translate |
+| Goal has no machine-parsable completion criterion | Harness **rejected**, cannot enter execution |
+| User explicitly refused requirement analysis | Use fast track, enter Phase 3 directly |
+| 2 consecutive harness validation failures | Force pause, write failure records to loop-state.yaml |
+| User specifies --turbo and Gate Check passes | Skip dialog, output files directly |
+| All L3 round goals completed and verified | Loop engineering **complete** |
 
 ---
 
-## 适用边界
+## Applicability
 
-### 应该使用本 skill
+### Use This Skill When
 
-- 启动新项目时建立工作基线
-- 已有代码但开发流程不可控
-- 需要让 Claude Code 稳定协作（不一次改太多）
-- 想学习 loop 工程方法论的开发者
+- Starting a new project and need a working baseline
+- Existing code has an uncontrollable development process
+- Need Claude Code to collaborate stably (avoid changing too much at once)
+- Learning loop engineering methodology
 
-### 不应使用本 skill
+### Do NOT Use This Skill When
 
-- 用户只要求"写一段代码"，不需要建流程
-- 项目已有成熟的 CI/CD + 测试体系 + 开发规范
-- 紧急修复线上 bug（先修再补流程）
-- 一次性脚本（用完即弃，不需要 loop）
-
----
-
-## 对话示例
-
-### 示例 1：新项目建立基线
-
-**用户**：我刚创建一个 Flask 项目，帮我建立开发流程。
-
-**loop-engineer**：
-
-让我先看一下项目现有文件。
-
-> [读取项目文件]
-
-**诊断结果：**
-
-> **类别**：新项目
-> **可运行性**：待验证（`python app.py` 可能缺少依赖）
-> **已有验证**：无
-> **关键风险**：项目结构未定型，依赖未锁定
-> **推荐路径**：分层循环型
-
-我建议按三轮来建立基线：
-
-1. **L3-1**：让项目可运行（验证：`python app.py` 启动后 `curl localhost:5000` 返回 200）
-2. **L3-2**：添加第一个接口测试（验证：`pytest test_app.py` 通过）
-3. **L3-3**：建立 CLAUDE.md 和 .harness 配置（验证：`python no_verify.py` 会报错）
-
-每轮预计 15-20 分钟。你要从哪一轮开始？
+- User just wants "a piece of code" without a workflow
+- Project already has mature CI/CD + testing + conventions
+- Emergency hotfix for a production bug (fix first, add workflow later)
+- One-off script (use once and discard, no loop needed)
 
 ---
 
-### 示例 2：有代码但无验证
+## Dialog Examples
 
-**用户**：我写了一个脚本，能跑但经常改坏，帮我加个护栏。
+### Example 1: New Project Baseline
 
-**loop-engineer**：
+**User**: I just created a Flask project, help me set up a development workflow.
 
-让我先看看你的脚本。
+**loop-engineer**:
 
-> [读取项目文件]
+Let me read the existing project files first.
 
-**诊断结果：**
+> [reads project files]
 
-> **类别**：半成品项目
-> **可运行性**：能
-> **已有验证**：无
-> **关键风险**：无验证，改错无法及时发现
-> **推荐路径**：分层循环型（精简版）
+**Diagnosis result:**
 
-对于单个脚本，推荐用精简版流程：
+> **Type**: New project
+> **Runnability**: Unknown (`python app.py` may miss dependencies)
+> **Existing validation**: None
+> **Key risks**: Project structure not finalized, dependencies not locked
+> **Recommended path**: Layered looping
 
-1. **L3-1**：添加语法检查 harness（验证：`python -c "ast.parse(...)"` 返回码 0）
-2. **L3-2**：添加功能测试 harness（验证：`python script.py --test` 输出包含 "PASS"）
-3. **L3-3**：建立 CLAUDE.md 记录工作流
+I suggest a three-round baseline:
 
-输出物只有两个文件：根 `CLAUDE.md` + `.harness/config.yaml`。
+1. **L3-1**: Make the project runnable (verify: `python app.py` starts and `curl localhost:5000` returns 200)
+2. **L3-2**: Add the first endpoint test (verify: `pytest test_app.py` passes)
+3. **L3-3**: Set up CLAUDE.md and .harness config (verify: modifying code without verification fails)
+
+Each round takes about 15-20 minutes. Which round would you like to start from?
 
 ---
 
-### 示例 3：已有测试，harness-first 快速通道
+### Example 2: Existing Scripts, No Validation
 
-**用户**：我的项目已经有 pytest 了，但每次改完我还是手动测。帮我自动跑。
+**User**: I wrote a script; it runs, but I keep breaking it when I change things. Add some guardrails.
 
-**loop-engineer**：
+**loop-engineer**:
 
-已有测试体系，走快速通道。
+Let me look at your script first.
 
-先看一下你的测试文件：
+> [reads project files]
 
-> [读取 tests/ 目录]
+**Diagnosis result:**
 
-你的 pytest 测试覆盖了核心逻辑。我直接设计 harness：
+> **Type**: Half-finished project
+> **Runnability**: Yes
+> **Existing validation**: None
+> **Key risks**: No validation, regressions go undetected
+> **Recommended path**: Layered looping (minimal version)
+
+For a single script, I recommend the minimal process:
+
+1. **L3-1**: Add a syntax check harness (verify: `python -c "ast.parse(...)"` returns 0)
+2. **L3-2**: Add a functional test harness (verify: `python script.py --test` output contains "PASS")
+3. **L3-3**: Set up CLAUDE.md documenting the workflow
+
+Outputs: only two files — root `CLAUDE.md` + `.harness/config.yaml`.
+
+---
+
+### Example 3: Existing Tests, Harness-First Fast Track
+
+**User**: My project already has pytest, but I still test manually after every change. Help me automate it.
+
+**loop-engineer**:
+
+Existing test system detected — using the fast track.
+
+Let me check your test files first:
+
+> [reads tests/ directory]
+
+Your pytest coverage looks good. I'll design the harness directly:
 
 ```yaml
 verifications:
   test_suite:
     input: "pytest tests/"
-    expected: "全部 passed"
-    failure_signal: "任意 test 失败"
-    rollback: "git checkout -- <改动的文件>"
+    expected: "all passed"
+    failure_signal: "any test fails"
+    rollback: "git checkout -- <changed files>"
 ```
 
-Loop 方案很简单：
+The loop plan is simple:
 
-1. 每轮改代码
-2. 跑 `pytest tests/`
-3. 通过则提交，失败则回滚
+1. Each round: modify code
+2. Run `pytest tests/`
+3. Pass → commit, fail → rollback
 
-需要帮你生成 .harness/config.yaml 文件吗？
+Need me to generate the .harness/config.yaml file?
